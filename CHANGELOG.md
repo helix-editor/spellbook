@@ -33,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (matching Hunspell and Nuspell). Previously affected dictionaries such as
   Korean, whose suffix rules are referenced through `AF` aliases, reported
   every suffixed word as misspelled.
+* Fixed stack overflows when checking compound words with `SIMPLIFIEDTRIPLE` or
+  `CHECKCOMPOUNDPATTERN` replacements and very short compound parts.
+* Fixed checking of compound words taking time exponential in the length of the
+  word when it can be split into parts in many ways. This applies to both
+  `COMPOUNDFLAG`-style compounds and `COMPOUNDRULE`.
+* Fixed a stack overflow in the suggester when `ICONV` introduces a dash. `ICONV`
+  is no longer applied again to the parts of a word with dashes.
+* Fixed a panic in the suggester when `IGNORE` erases all characters of a stem.
+  Empty suggestions are now discarded.
+* Words which `ICONV` makes longer than `MAX_WORD_LEN` are now rejected.
 
 ### Performance
 
