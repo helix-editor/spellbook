@@ -915,58 +915,6 @@ pub(crate) enum CompoundRuleModifier {
 
 type CompoundRule = Box<[CompoundRuleElement]>;
 
-fn compound_rule_matches(pattern: &[CompoundRuleElement], data: &[&FlagSet]) -> bool {
-    use crate::alloc::vec;
-    use CompoundRuleModifier::*;
-
-    // TODO: try reimplementing with recursion instead of a Vec-based stack?
-    let mut stack = vec![(0, 0)];
-
-    while let Some((pattern_idx, data_idx)) = stack.pop() {
-        if pattern_idx == pattern.len() {
-            return data_idx == data.len();
-        }
-
-        // Nuspell does this a little differently. As mentioned in the `CompoundRuleElement` docs
-        // they don't preprocess the rules so the wildcards remain in the strings as `*`/`?`
-        // characters. It looks ahead (`pattern_idx + 1`) to find the modifier and when it skips
-        // over the modifier it jumps ahead by 2. We jump ahead by one below and use the modifier
-        // we parsed instead.
-
-        let flag_matches = match data.get(data_idx) {
-            Some(flagset) => flagset.contains(&pattern[pattern_idx].flag),
-            None => false,
-        };
-        match pattern[pattern_idx].modifier {
-            Some(ZeroOrOne) => {
-                // Try as if the flag didn't match (allowed since the pattern may match 0 times).
-                stack.push((pattern_idx + 1, data_idx));
-                if flag_matches {
-                    // Try as if it did match: consume the pattern token and move on.
-                    stack.push((pattern_idx + 1, data_idx + 1));
-                }
-            }
-            Some(ZeroOrMore) => {
-                // Try as if the flag didn't match (allowed since the pattern may match 0 times).
-                stack.push((pattern_idx + 1, data_idx));
-                if flag_matches {
-                    // Try as if it did match. Don't consume the pattern token because it can
-                    // match infinitely.
-                    stack.push((pattern_idx, data_idx + 1));
-                }
-            }
-            None => {
-                // Without a modifier, only continue searching if the flag matched.
-                if flag_matches {
-                    stack.push((pattern_idx + 1, data_idx + 1));
-                }
-            }
-        }
-    }
-
-    false
-}
-
 /// A set of rules that can be used to detect whether constructed compounds are allowed.
 ///
 /// TODO: talk about wildcards, show a compounding example.
@@ -1003,22 +951,74 @@ impl CompoundRuleTable {
         self.all_flags.has_intersection(flagset)
     }
 
-    /// Checks whether any rule in the compound table matches the sequence of flagsets.
-    ///
-    /// Also see Checker's `check_compound_with_rules_impl`. This function is passed a possible
-    /// interpretation of a compound. Consider "10th" and the en_US dictionary. The checker might
-    /// split up the word to be "1/n1" (L4) and "0th/pt" (L3). So this function would be passed
-    /// `&[flagset!['n', '1'], flagset!['p', 't']]`. The matching logic in compound_rule_matches
-    /// uses `FlagSet::contains` on these flagsets to look up whether the flagset matches the
-    /// pattern. en_US defines the compounding for this as `n*1t` - `n` being a flag on any single
-    /// digit, `*` meaning as many of those as you want (including none) and then a required `1`
-    /// flag and `t` flag - which match the input. compound_rule_matches tries different
-    /// interpretations of the modifiers to check if the pattern matches.
-    pub fn any_rule_matches(&self, flagsets: &[&FlagSet]) -> bool {
-        self.rules
-            .iter()
-            .any(|rule| compound_rule_matches(rule, flagsets))
+    /// The states from which to start matching the parts of a compound: the start of each rule.
+    pub fn start_states(&self) -> Vec<CompoundRuleState> {
+        (0..self.rules.len())
+            .map(|rule| CompoundRuleState { rule, element: 0 })
+            .collect()
     }
+
+    /// Finds the states which can be reached from any of the given states by matching one more
+    /// part of a compound, which has the given flagset.
+    ///
+    /// Also see Checker's `check_compound_with_rules_impl`. Consider "10th" and the en_US
+    /// dictionary. The checker might split up the word to be "1/n1" (L4) and "0th/pt" (L3). So
+    /// this function would be called with `flagset!['n', '1']` and then with
+    /// `flagset!['p', 't']`. en_US defines the compounding for this as `n*1t` - `n` being a flag
+    /// on any single digit, `*` meaning as many of those as you want (including none) and then a
+    /// required `1` flag and `t` flag - which match the input. The first call may match either
+    /// `n*` or `1` so it returns a state for each. Only the latter can match `t` next, and that
+    /// completes the rule.
+    pub fn advance(
+        &self,
+        states: &[CompoundRuleState],
+        flagset: &FlagSet,
+    ) -> Vec<CompoundRuleState> {
+        use CompoundRuleModifier::*;
+
+        let mut next_states = Vec::new();
+        for state in states {
+            let elements = self.rules[state.rule].iter().enumerate();
+            for (idx, element) in elements.skip(state.element) {
+                if flagset.contains(&element.flag) {
+                    let next_state = CompoundRuleState {
+                        rule: state.rule,
+                        // Stay on the element if it can match again.
+                        element: match element.modifier {
+                            Some(ZeroOrMore) => idx,
+                            Some(ZeroOrOne) | None => idx + 1,
+                        },
+                    };
+                    if !next_states.contains(&next_state) {
+                        next_states.push(next_state);
+                    }
+                }
+                // Elements with a modifier may match zero times, so try the next one too.
+                if element.modifier.is_none() {
+                    break;
+                }
+            }
+        }
+        next_states
+    }
+
+    /// Checks whether any of the states has matched an entire rule.
+    pub fn any_complete(&self, states: &[CompoundRuleState]) -> bool {
+        states.iter().any(|state| {
+            self.rules[state.rule][state.element..]
+                .iter()
+                .all(|element| element.modifier.is_some())
+        })
+    }
+}
+
+/// How much of a compound rule has been matched by the parts of a compound so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CompoundRuleState {
+    /// The index of the rule in the table.
+    rule: usize,
+    /// The index of the next element to match within the rule.
+    element: usize,
 }
 
 /// Storage for two strings within the allocation of one `Box<str>`.
@@ -1738,9 +1738,11 @@ mod test {
     }
 
     fn compound_rule_matches(pattern: &[CompoundRuleElement], data: &str) -> bool {
-        let flagsets: Vec<_> = data.chars().map(|ch| flagset!(ch)).collect();
-        let borrowed: Vec<_> = flagsets.iter().collect();
-        super::compound_rule_matches(pattern, &borrowed)
+        let table = CompoundRuleTable::from(Vec::from([CompoundRule::from(pattern)]));
+        let states = data.chars().fold(table.start_states(), |states, ch| {
+            table.advance(&states, &flagset!(ch))
+        });
+        table.any_complete(&states)
     }
 
     #[test]
