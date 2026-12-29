@@ -1317,7 +1317,10 @@ impl CaseHandling {
         let mut output = String::with_capacity(word.len());
         output.push_str(&word[..idx]);
         let mut chars = word[idx..].char_indices();
-        let (_, ch) = chars.next().expect("a char at the given index");
+        let Some((_, ch)) = chars.next() else {
+            // There is no character to change at the end of the word.
+            return output;
+        };
         match self {
             Self::Turkic if ch == 'ı' => output.push('I'),
             Self::Turkic if ch == 'i' => output.push('İ'),
