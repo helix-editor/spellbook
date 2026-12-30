@@ -77,25 +77,25 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
             return;
         }
 
+        self.suggest_impl(word, true, out);
+    }
+
+    /// Finds suggestions for a word or, for words with dashes, for one of its parts.
+    ///
+    /// Like in Hunspell, `split_dashes` is `false` for the parts. `ICONV` is applied to each part
+    /// and may introduce more dashes, so splitting the parts again could go on forever.
+    fn suggest_impl(&self, word: &str, split_dashes: bool, out: &mut Vec<String>) {
+        if word.is_empty() {
+            return;
+        }
+
         // ICONV
         let word = self.checker.aff.input_conversions.convert(word);
         // The conversion may have made the word longer.
         if word.len() > MAX_WORD_LEN {
             return;
         }
-
-        self.suggest_impl(&word, out);
-    }
-
-    /// Finds suggestions for a word which has already had the `ICONV` conversions applied.
-    ///
-    /// This is called recursively for the parts of words with dashes. The parts must not be
-    /// converted again since that could introduce more dashes.
-    fn suggest_impl(&self, word: &str, out: &mut Vec<String>) {
-        if word.is_empty() {
-            return;
-        }
-
+        let word = word.as_ref();
         let casing = classify_casing(word);
         let mut hq_suggestions = false;
 
@@ -234,7 +234,7 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
 
         // For words with dashes, if there isn't already a suggestion with dashes, try replacing
         // each of the subwords by running the subword through the suggester.
-        let has_dash = word.contains('-');
+        let has_dash = split_dashes && word.contains('-');
         let has_dash_sug = has_dash && out.iter().any(|s| s.contains('-'));
         if has_dash && !has_dash_sug {
             // TODO: move this out into its own function?
@@ -247,7 +247,7 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
                     None => &word[i..],
                 };
                 if !self.checker.check(part) {
-                    self.suggest_impl(part, &mut suggestions_tmp);
+                    self.suggest_impl(part, false, &mut suggestions_tmp);
                     let mut buffer = String::with_capacity(word.len());
                     for s in suggestions_tmp.drain(..) {
                         buffer.clear();
@@ -1498,11 +1498,12 @@ mod test {
         let mut out = Vec::new();
         dict.suggest("BäB", &mut out);
     }
+
     #[test]
     fn input_conversion_introducing_dashes() {
         // <https://github.com/helix-editor/spellbook/issues/22>
-        // ICONV was applied again to each part of a word with dashes, introducing another dash
-        // each time until the stack overflowed.
+        // ICONV is applied again to each part of a word with dashes. The parts were then split
+        // again too, introducing another dash each time until the stack overflowed.
         let aff = r#"
         ICONV 1
         ICONV a -a
@@ -1513,6 +1514,19 @@ mod test {
         let dict = Dictionary::new(aff, dic).unwrap();
         assert!(suggest(&dict, "xay").is_empty());
         assert_eq!(suggest(&dict, "hellox-hello"), ["hello-hello"]);
+    }
+
+    #[test]
+    fn input_conversion_of_dash_parts() {
+        // The conversion only applies at the end of a word so it doesn't change the whole word.
+        let aff = r#"
+        ICONV 1
+        ICONV a_ b
+        TRY x
+        MAXNGRAMSUGS 0
+        "#;
+        let dict = Dictionary::new(aff, "2\nbx\nhello\n").unwrap();
+        assert_eq!(suggest(&dict, "a-hello"), ["bx-hello"]);
     }
 
     #[test]
