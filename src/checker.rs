@@ -1445,7 +1445,11 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         // part usually leaves less to check but expansions can add as much as was split off, or
         // more. That is fine as long as they use up some of the original word. Otherwise we would
         // be expanding text which only exists because of an earlier expansion, possibly forever.
-        if rest >= search.rest || word.len() > MAX_EXPANDED_COMPOUND_LEN {
+        if rest >= search.rest {
+            return None;
+        }
+        search.longest = search.longest.max(word.len());
+        if word.len() > MAX_EXPANDED_COMPOUND_LEN {
             return None;
         }
 
@@ -1460,15 +1464,41 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 (num_parts.min(max + 1), self.count_syllables(word))
             }),
         };
-        if let Some(result) = search.results.get(&key) {
+        if let Some((result, longest_rest)) = search.results.get(&key) {
+            // With more text before the rest, expansions may now exceed the limit.
+            let longest = start_pos + longest_rest;
+            if longest <= MAX_EXPANDED_COMPOUND_LEN {
+                search.longest = search.longest.max(longest);
+                return *result;
+            }
+        }
+        // Note that a rest which isn't valid with less text before it may be valid with more: the
+        // limit can rule out a way to split it whose flags are rejected in favor of another.
+        if let Some(result) = search
+            .limited_results
+            .get(&start_pos)
+            .and_then(|results| results.get(&key))
+        {
+            search.longest = usize::MAX;
             return *result;
         }
 
         let outer_rest = core::mem::replace(&mut search.rest, rest);
+        let outer_longest = core::mem::replace(&mut search.longest, word.len());
         let result =
             self.check_compound_impl::<AT_COMPOUND_MIDDLE>(word, start_pos, num_parts, search);
+        if search.longest <= MAX_EXPANDED_COMPOUND_LEN {
+            let longest_rest = search.longest - start_pos;
+            search.results.insert(key, (result, longest_rest));
+        } else {
+            search
+                .limited_results
+                .entry(start_pos)
+                .or_default()
+                .insert(key, result);
+        }
         search.rest = outer_rest;
-        search.results.insert(key, result);
+        search.longest = search.longest.max(outer_longest);
         result
     }
 
@@ -2725,8 +2755,14 @@ struct CompoundSearch<'aff> {
     forceucase: Forceucase,
     /// The rest of the compound which is currently being checked.
     rest: CompoundRest,
-    /// The results of checking each rest of the compound so far.
-    results: BTreeMap<CompoundRestKey, Option<CompoundingResult<'aff>>>,
+    /// The length of the longest word which was reached while checking the current rest.
+    longest: usize,
+    /// The results of checking each rest of the compound so far, with the length that the rest
+    /// was expanded to at most.
+    results: BTreeMap<CompoundRestKey, (Option<CompoundingResult<'aff>>, usize)>,
+    /// The results which were affected by `MAX_EXPANDED_COMPOUND_LEN`. These also depend on the
+    /// length of the text before the rest, which is the key of the outer map.
+    limited_results: BTreeMap<usize, BTreeMap<CompoundRestKey, Option<CompoundingResult<'aff>>>>,
 }
 
 impl CompoundSearch<'_> {
@@ -2737,7 +2773,9 @@ impl CompoundSearch<'_> {
                 original_len: word.len(),
                 len: word.len(),
             },
+            longest: word.len(),
             results: BTreeMap::new(),
+            limited_results: BTreeMap::new(),
         }
     }
 }
@@ -2753,7 +2791,8 @@ struct CompoundRest {
     len: usize,
 }
 
-/// Everything that determines whether the rest of a compound is valid.
+/// Everything that determines whether the rest of a compound is valid, as long as expanding it
+/// doesn't exceed `MAX_EXPANDED_COMPOUND_LEN`.
 ///
 /// The position of the rest within the word is not enough to identify it since
 /// `SIMPLIFIEDTRIPLE` and `CHECKCOMPOUNDPATTERN` replacements rewrite the word.
@@ -3361,6 +3400,42 @@ ski/A
             + " q\n";
         let dict = Dictionary::new(&aff, "2\nba/A\nbc/A\n").unwrap();
         assert!(!dict.check(&("b".repeat(100) + "q")));
+    }
+
+    #[test]
+    fn compound_pattern_replacement_exceeding_max_len() {
+        // "x" can be expanded in two ways which leave the same rest to check. The first is so long
+        // that "y" can't be expanded after it but that is still possible after the second.
+        let end1 = "m".repeat(358) + "k";
+        let end2 = "n".repeat(358);
+        let aff = alloc::format!(
+            "COMPOUNDMIN 1\nCOMPOUNDFLAG A\nCHECKCOMPOUNDPATTERN 3\n\
+             CHECKCOMPOUNDPATTERN {end1} b x\n\
+             CHECKCOMPOUNDPATTERN k b x\n\
+             CHECKCOMPOUNDPATTERN {end2} b y\n"
+        );
+        let dic = alloc::format!("4\na{end1}/A\nak/A\nba{end2}/A\nb/A\n");
+        let dict = Dictionary::new(&aff, &dic).unwrap();
+        assert!(dict.check("axay"));
+
+        // After the first way to expand "x", expanding "z" to `end2` is just short enough. That
+        // part has a flag which the third pattern forbids. After the second way it is too long as
+        // well, which leaves "bz" + "qr".
+        let end1 = "m".repeat(359);
+        let end2 = "n".repeat(356);
+        let begin = "c".repeat(357);
+        let aff = alloc::format!(
+            "COMPOUNDMIN 1\nCOMPOUNDFLAG A\nCHECKCOMPOUNDPATTERN 5\n\
+             CHECKCOMPOUNDPATTERN k p/X x\n\
+             CHECKCOMPOUNDPATTERN ttk p x\n\
+             CHECKCOMPOUNDPATTERN p b/F\n\
+             CHECKCOMPOUNDPATTERN {end1} {begin} z\n\
+             CHECKCOMPOUNDPATTERN {end2} {begin} z\n"
+        );
+        let dic =
+            alloc::format!("8\nak/A\nattk/A\np/A\nb{end1}/A\nb{end2}/AF\n{begin}/A\nqr/A\nbz/A\n");
+        let dict = Dictionary::new(&aff, &dic).unwrap();
+        assert!(dict.check("axbzqr"));
     }
 
     #[test]
