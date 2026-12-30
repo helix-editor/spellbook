@@ -922,6 +922,7 @@ type CompoundRule = Box<[CompoundRuleElement]>;
 pub(crate) struct CompoundRuleTable {
     rules: Box<[CompoundRule]>,
     all_flags: FlagSet,
+    start_states: Box<[CompoundRuleState]>,
 }
 
 impl From<Vec<CompoundRule>> for CompoundRuleTable {
@@ -931,9 +932,14 @@ impl From<Vec<CompoundRule>> for CompoundRuleTable {
             .flat_map(|rule| rule.iter().map(|el| el.flag))
             .collect();
 
+        let start_states: Vec<_> = (0..rules.len())
+            .map(|rule| CompoundRuleState { rule, element: 0 })
+            .collect();
+
         Self {
             rules: rules.into_boxed_slice(),
             all_flags: all_flags.into(),
+            start_states: start_states.into_boxed_slice(),
         }
     }
 }
@@ -952,10 +958,9 @@ impl CompoundRuleTable {
     }
 
     /// The states from which to start matching the parts of a compound: the start of each rule.
-    pub fn start_states(&self) -> Vec<CompoundRuleState> {
-        (0..self.rules.len())
-            .map(|rule| CompoundRuleState { rule, element: 0 })
-            .collect()
+    #[inline]
+    pub fn start_states(&self) -> &[CompoundRuleState] {
+        &self.start_states
     }
 
     /// Finds the states which can be reached from any of the given states by matching one more
@@ -969,6 +974,8 @@ impl CompoundRuleTable {
     /// required `1` flag and `t` flag - which match the input. The first call may match either
     /// `n*` or `1` so it returns a state for each. Only the latter can match `t` next, and that
     /// completes the rule.
+    ///
+    /// The states must be sorted, and the returned states are sorted too.
     pub fn advance(
         &self,
         states: &[CompoundRuleState],
@@ -977,9 +984,23 @@ impl CompoundRuleTable {
         use CompoundRuleModifier::*;
 
         let mut next_states = Vec::new();
+        // Everything before this has been looked at already. States of the same rule overlap when
+        // there are wildcards between them: matching from the earlier one also covers the later
+        // one. Without skipping those the elements would be looked at once for each state.
+        let mut unseen = CompoundRuleState {
+            rule: 0,
+            element: 0,
+        };
         for state in states {
+            if *state < unseen {
+                continue;
+            }
             let elements = self.rules[state.rule].iter().enumerate();
             for (idx, element) in elements.skip(state.element) {
+                unseen = CompoundRuleState {
+                    rule: state.rule,
+                    element: idx + 1,
+                };
                 if flagset.contains(&element.flag) {
                     let next_state = CompoundRuleState {
                         rule: state.rule,
@@ -989,7 +1010,7 @@ impl CompoundRuleTable {
                             Some(ZeroOrOne) | None => idx + 1,
                         },
                     };
-                    if !next_states.contains(&next_state) {
+                    if next_states.last() != Some(&next_state) {
                         next_states.push(next_state);
                     }
                 }
@@ -1004,10 +1025,15 @@ impl CompoundRuleTable {
 
     /// Checks whether any of the states has matched an entire rule.
     pub fn any_complete(&self, states: &[CompoundRuleState]) -> bool {
-        states.iter().any(|state| {
-            self.rules[state.rule][state.element..]
-                .iter()
-                .all(|element| element.modifier.is_some())
+        states.iter().enumerate().any(|(idx, state)| {
+            // The states are sorted, so the last one for each rule has the least left to match.
+            let has_later = states
+                .get(idx + 1)
+                .is_some_and(|next| next.rule == state.rule);
+            !has_later
+                && self.rules[state.rule][state.element..]
+                    .iter()
+                    .all(|element| element.modifier.is_some())
         })
     }
 }
@@ -1742,9 +1768,11 @@ mod test {
 
     fn compound_rule_matches(pattern: &[CompoundRuleElement], data: &str) -> bool {
         let table = CompoundRuleTable::from(Vec::from([CompoundRule::from(pattern)]));
-        let states = data.chars().fold(table.start_states(), |states, ch| {
-            table.advance(&states, &flagset!(ch))
-        });
+        let states = data
+            .chars()
+            .fold(table.start_states().to_vec(), |states, ch| {
+                table.advance(&states, &flagset!(ch))
+            });
         table.any_complete(&states)
     }
 
