@@ -2,10 +2,15 @@ use core::hash::BuildHasher;
 
 use crate::{
     aff::{
-        AffData, Affix, AffixKind, CompoundPattern, Pfx, Prefix, Sfx, StemBuf, Suffix,
-        HIDDEN_HOMONYM_FLAG,
+        AffData, Affix, AffixKind, CompoundPattern, CompoundRuleState, Pfx, Prefix, Sfx, StemBuf,
+        Suffix, HIDDEN_HOMONYM_FLAG,
     },
-    alloc::{fmt, string::String, vec::Vec},
+    alloc::{
+        boxed::Box,
+        collections::{BTreeMap, BTreeSet},
+        fmt,
+        string::String,
+    },
     classify_casing, erase_chars, AffixingMode, Casing, Dictionary, Flag, FlagSet, Stem, WordList,
     AT_COMPOUND_BEGIN, AT_COMPOUND_END, AT_COMPOUND_MIDDLE, FULL_WORD, MAX_WORD_LEN,
 };
@@ -104,6 +109,11 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
 
         if word.is_empty() {
             return true;
+        }
+
+        // `ICONV` may have made the word longer.
+        if word.len() > MAX_WORD_LEN {
+            return false;
         }
 
         // TODO: remove this abbreviation stuff and have the tokenizer take over
@@ -1388,12 +1398,16 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         &self,
         word: &str,
         allow_bad_forceucase: Forceucase,
-    ) -> Option<CompoundingResult<'_>> {
+    ) -> Option<CompoundingResult<'a>> {
         if self.aff.options.allows_compounding() {
             // Note that Nuspell passes along basically a `&mut String`. We can avoid that by
             // subslicing the word `&str`. Also see `check_compound_with_rules`.
-            if let Some(result) = self.check_compound_impl::<MODE>(word, 0, 0, allow_bad_forceucase)
-            {
+            if let Some(result) = self.check_compound_impl::<MODE>(
+                word,
+                0,
+                0,
+                &mut CompoundSearch::new(word, allow_bad_forceucase),
+            ) {
                 return Some(result);
             }
         }
@@ -1405,13 +1419,118 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         None
     }
 
+    /// Checks whether the rest of a compound, `word[start_pos..]`, is itself a compound.
+    ///
+    /// `inserted_len` is the number of bytes at the start of the rest which are not in the text
+    /// it was split from but come from expanding a `SIMPLIFIEDTRIPLE` or a
+    /// `CHECKCOMPOUNDPATTERN` replacement.
+    ///
+    /// The same rest is reached once for each way of splitting up what comes before it, so the
+    /// result is remembered in `search`. Without that the time taken doubles with every
+    /// character for words which can be split in many ways.
+    fn check_compound_rest(
+        &self,
+        word: &str,
+        start_pos: usize,
+        inserted_len: usize,
+        num_parts: usize,
+        search: &mut CompoundSearch<'a>,
+    ) -> Option<CompoundingResult<'a>> {
+        let len = word.len() - start_pos;
+        let rest = CompoundRest {
+            original_len: search.rest.original_len.min(len - inserted_len),
+            len,
+        };
+        // `original_len` never grows, so this ensures that the recursion ends. Splitting off a
+        // part usually leaves less to check but expansions can add as much as was split off, or
+        // more. That is fine as long as they use up some of the original word. Otherwise we would
+        // be expanding text which only exists because of an earlier expansion, possibly forever.
+        if rest >= search.rest {
+            return None;
+        }
+        search.longest = search.longest.max(word.len());
+        if word.len() > MAX_EXPANDED_COMPOUND_LEN {
+            return None;
+        }
+
+        let context_len = self.compound_context_len(&word[..start_pos]);
+        let key = CompoundRestKey {
+            text: word.as_bytes()[start_pos - context_len..].into(),
+            rest,
+            // These only affect the result when there is a limit on the number of words. How far
+            // the limit is exceeded doesn't matter.
+            limits: self.aff.options.compound_max_word_count.map(|max| {
+                let max = usize::from(max.get());
+                (num_parts.min(max + 1), self.count_syllables(word))
+            }),
+        };
+        if let Some((result, longest_rest)) = search.results.get(&key) {
+            // With more text before the rest, expansions may now exceed the limit.
+            let longest = start_pos + longest_rest;
+            if longest <= MAX_EXPANDED_COMPOUND_LEN {
+                search.longest = search.longest.max(longest);
+                return *result;
+            }
+        }
+        // Note that a rest which isn't valid with less text before it may be valid with more: the
+        // limit can rule out a way to split it whose flags are rejected in favor of another.
+        if let Some(result) = search
+            .limited_results
+            .get(&start_pos)
+            .and_then(|results| results.get(&key))
+        {
+            search.longest = usize::MAX;
+            return *result;
+        }
+
+        let outer_rest = core::mem::replace(&mut search.rest, rest);
+        let outer_longest = core::mem::replace(&mut search.longest, word.len());
+        let result =
+            self.check_compound_impl::<AT_COMPOUND_MIDDLE>(word, start_pos, num_parts, search);
+        if search.longest <= MAX_EXPANDED_COMPOUND_LEN {
+            let longest_rest = search.longest - start_pos;
+            search.results.insert(key, (result, longest_rest));
+        } else {
+            search
+                .limited_results
+                .entry(start_pos)
+                .or_default()
+                .insert(key, result);
+        }
+        search.rest = outer_rest;
+        search.longest = search.longest.max(outer_longest);
+        result
+    }
+
+    /// Finds how many bytes at the end of `before`, the text before the rest of a compound, can
+    /// affect whether the rest is valid.
+    ///
+    /// `CHECKCOMPOUNDTRIPLE` and `SIMPLIFIEDTRIPLE` look at the two characters before a split, the
+    /// first of which may come before the rest. `CHECKCOMPOUNDPATTERN` compares the text before a
+    /// split to the start of the pattern, so what matters is the part of that which `before`
+    /// already ends with. Any shorter part that it ends with too is a suffix of the longest one.
+    fn compound_context_len(&self, before: &str) -> usize {
+        let last_char_len = before.chars().next_back().map_or(0, char::len_utf8);
+        self.aff
+            .compound_patterns
+            .iter()
+            .filter_map(|pattern| {
+                let first_word_end = &pattern.begin_end_chars.full_str().as_bytes()
+                    [..pattern.begin_end_chars.partition()];
+                (last_char_len + 1..first_word_end.len())
+                    .rev()
+                    .find(|len| before.as_bytes().ends_with(&first_word_end[..*len]))
+            })
+            .fold(last_char_len, usize::max)
+    }
+
     fn check_compound_impl<const MODE: AffixingMode>(
         &self,
         word: &str,
         start_pos: usize,
         num_parts: usize,
-        allow_bad_forceucase: Forceucase,
-    ) -> Option<CompoundingResult<'_>> {
+        search: &mut CompoundSearch<'a>,
+    ) -> Option<CompoundingResult<'a>> {
         let min_chars = self
             .aff
             .options
@@ -1420,22 +1539,14 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
             .unwrap_or(3) as usize;
 
         for i in bytes_within(word, start_pos, min_chars) {
-            if let Some(result) = self.check_compound_classic::<MODE>(
-                word,
-                start_pos,
-                i,
-                num_parts,
-                allow_bad_forceucase,
-            ) {
+            if let Some(result) =
+                self.check_compound_classic::<MODE>(word, start_pos, i, num_parts, search)
+            {
                 return Some(result);
             }
 
             if let Some(result) = self.check_compound_with_pattern_replacements::<MODE>(
-                word,
-                start_pos,
-                i,
-                num_parts,
-                allow_bad_forceucase,
+                word, start_pos, i, num_parts, search,
             ) {
                 return Some(result);
             }
@@ -1450,8 +1561,8 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         start_pos: usize,
         i: usize,
         mut num_part: usize,
-        forceucase: Forceucase,
-    ) -> Option<CompoundingResult<'_>> {
+        search: &mut CompoundSearch<'a>,
+    ) -> Option<CompoundingResult<'a>> {
         // There's an odd bit of code in Nuspell here that declares `old_num_part` and sets it
         // to `num_part` instead of declaring it below. The variable isn't used between here and
         // the declaration below but Nuspell sets it here anyways. Nuspell must declare
@@ -1488,7 +1599,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         };
@@ -1501,7 +1612,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1511,7 +1622,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1521,7 +1632,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1531,11 +1642,11 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
-        if forceucase.forbid()
+        if search.forceucase.forbid()
             && has_flag!(
                 part2_entry.flags,
                 self.aff.options.compound_force_uppercase_flag
@@ -1546,7 +1657,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1583,7 +1694,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                     start_pos,
                     i,
                     num_part,
-                    forceucase,
+                    search,
                     part1_entry,
                 );
             }
@@ -1598,18 +1709,16 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         start_pos: usize,
         i: usize,
         num_part: usize,
-        forceucase: Forceucase,
+        search: &mut CompoundSearch<'a>,
         part1_entry: CompoundingResult<'a>,
-    ) -> Option<CompoundingResult<'_>> {
-        let Some(part2_entry) =
-            self.check_compound_impl::<AT_COMPOUND_MIDDLE>(word, i, num_part + 1, forceucase)
-        else {
+    ) -> Option<CompoundingResult<'a>> {
+        let Some(part2_entry) = self.check_compound_rest(word, i, 0, num_part + 1, search) else {
             return self.check_compound_classic_try_simplified_triple(
                 word,
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         };
@@ -1619,7 +1728,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1641,7 +1750,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                     start_pos,
                     i,
                     num_part,
-                    forceucase,
+                    search,
                     part1_entry,
                 );
             }
@@ -1656,7 +1765,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                     start_pos,
                     i,
                     num_part,
-                    forceucase,
+                    search,
                     part1_entry,
                 );
             }
@@ -1671,9 +1780,9 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         start_pos: usize,
         i: usize,
         num_part: usize,
-        forceucase: Forceucase,
+        search: &mut CompoundSearch<'a>,
         part1_entry: CompoundingResult<'a>,
-    ) -> Option<CompoundingResult<'_>> {
+    ) -> Option<CompoundingResult<'a>> {
         if !self.aff.options.compound_simplified_triple {
             return None;
         }
@@ -1700,7 +1809,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         };
@@ -1714,7 +1823,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1726,7 +1835,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1737,7 +1846,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1750,11 +1859,11 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
-        if forceucase.forbid()
+        if search.forceucase.forbid()
             && has_flag!(
                 part2_entry.flags,
                 self.aff.options.compound_force_uppercase_flag
@@ -1766,7 +1875,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 start_pos,
                 i,
                 num_part,
-                forceucase,
+                search,
                 part1_entry,
             );
         }
@@ -1790,15 +1899,12 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         start_pos: usize,
         i: usize,
         num_part: usize,
-        forceucase: Forceucase,
+        search: &mut CompoundSearch<'a>,
         part1_entry: CompoundingResult<'a>,
-    ) -> Option<CompoundingResult<'_>> {
-        let part2_entry = self.check_compound_impl::<AT_COMPOUND_MIDDLE>(
-            &word_with_triple,
-            i,
-            num_part + 1,
-            forceucase,
-        )?;
+    ) -> Option<CompoundingResult<'a>> {
+        let inserted_len = word_with_triple.len() - word.len();
+        let part2_entry =
+            self.check_compound_rest(&word_with_triple, i, inserted_len, num_part + 1, search)?;
         if self.is_compound_forbidden_by_patterns(&word_with_triple, i, &part1_entry, &part2_entry)
         {
             return None;
@@ -1924,8 +2030,8 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         start_pos: usize,
         i: usize,
         num_parts: usize,
-        allow_bad_forceucase: Forceucase,
-    ) -> Option<CompoundingResult<'_>> {
+        search: &mut CompoundSearch<'a>,
+    ) -> Option<CompoundingResult<'a>> {
         for pattern in self.aff.compound_patterns.iter() {
             let Some(replacement) = pattern.replacement.as_deref() else {
                 continue;
@@ -1943,6 +2049,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
             scratch.push_str(begin_end_chars);
             scratch.push_str(&word[i + replacement.len()..]);
             let j = i + pattern.begin_end_chars.partition();
+            let inserted_len = begin_end_chars.len() - pattern.begin_end_chars.partition();
 
             let Some(part1_entry) = self.check_word_in_compound::<MODE>(&scratch[start_pos..j])
             else {
@@ -1990,7 +2097,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 if self.aff.options.compound_check_rep && self.is_rep_similar(&word[start_pos..]) {
                     break 'plain_second_word;
                 }
-                if allow_bad_forceucase.forbid()
+                if search.forceucase.forbid()
                     && has_flag!(
                         part2_entry.flags,
                         self.aff.options.compound_force_uppercase_flag
@@ -2012,12 +2119,9 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
             // Second attempt: the second part is itself a compound. Breaking out falls through to
             // the simplified-triple attempt.
             'recursive_second_word: {
-                let Some(part2_entry) = self.check_compound_impl::<AT_COMPOUND_MIDDLE>(
-                    &scratch,
-                    j,
-                    num_parts + 1,
-                    allow_bad_forceucase,
-                ) else {
+                let Some(part2_entry) =
+                    self.check_compound_rest(&scratch, j, inserted_len, num_parts + 1, search)
+                else {
                     break 'recursive_second_word;
                 };
                 if pattern
@@ -2088,7 +2192,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
                 if self.aff.options.compound_check_rep && self.is_rep_similar(&word[start_pos..]) {
                     break 'simplified_triple;
                 }
-                if allow_bad_forceucase.forbid()
+                if search.forceucase.forbid()
                     && has_flag!(
                         part2_entry.flags,
                         self.aff.options.compound_force_uppercase_flag
@@ -2108,11 +2212,12 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
             }
 
             // Final attempt: simplified triple where the second part is itself a compound.
-            let Some(part2_entry) = self.check_compound_impl::<AT_COMPOUND_MIDDLE>(
+            let Some(part2_entry) = self.check_compound_rest(
                 &scratch_triple,
                 j,
+                inserted_len + enc_cp_len,
                 num_parts + 1,
-                allow_bad_forceucase,
+                search,
             ) else {
                 continue;
             };
@@ -2147,7 +2252,7 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
     fn check_word_in_compound<const MODE: AffixingMode>(
         &self,
         word: &str,
-    ) -> Option<CompoundingResult<'_>> {
+    ) -> Option<CompoundingResult<'a>> {
         let compound_flag = match MODE {
             AT_COMPOUND_BEGIN => self.aff.options.compound_begin_flag,
             AT_COMPOUND_MIDDLE => self.aff.options.compound_middle_flag,
@@ -2357,17 +2462,24 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         &self,
         word: &str,
         forceucase: Forceucase,
-    ) -> Option<CompoundingResult<'_>> {
-        self.check_compound_with_rules_impl(word, &mut Vec::new(), 0, forceucase)
+    ) -> Option<CompoundingResult<'a>> {
+        self.check_compound_with_rules_impl(
+            word,
+            self.aff.compound_rules.start_states(),
+            0,
+            forceucase,
+            &mut BTreeSet::new(),
+        )
     }
 
     fn check_compound_with_rules_impl(
         &self,
         word: &str,
-        words_data: &mut Vec<&'a FlagSet>,
+        states: &[CompoundRuleState],
         start_pos: usize,
         forceucase: Forceucase,
-    ) -> Option<CompoundingResult<'_>> {
+        failed: &mut BTreeSet<(usize, CompoundRuleState)>,
+    ) -> Option<CompoundingResult<'a>> {
         // Notes on differences from Nuspell's version of this function:
         //
         // It passes basically a `&mut String` with this function which is used with C++'s
@@ -2377,8 +2489,13 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
         //
         // There's a `try_recursive` label that Nuspell jumps to in order to recurse or continue
         // to the next iteration of the loop. We just do the recursion/continuing instead of
-        // jumping (since that doesn't exist in Rust). It also uses `AT_SCOPE_EXIT` to pop the
-        // part flags off of the `words_data` stack. We do that manually.
+        // jumping (since that doesn't exist in Rust).
+        //
+        // Nuspell collects the flags of each part and matches them against the rules once it has
+        // reached the end of the word. We instead track how far into each rule the parts so far
+        // have gotten (`states`). That way we stop as soon as no rule can match, and `failed` can
+        // record the states from which the rest of the word is known not to match. Without that
+        // the time taken doubles with every character for words which can be split in many ways.
         let min_chars = self
             .aff
             .options
@@ -2397,36 +2514,45 @@ impl<'a, S: BuildHasher> Checker<'a, S> {
             else {
                 continue;
             };
-            words_data.push(part1_flags);
+            let mut part1_states = self.aff.compound_rules.advance(states, part1_flags);
+            if part1_states.is_empty() {
+                continue;
+            }
 
             // Check whether the remainder of the word is a valid final part.
-            let direct_match = if let Some((_part2_stem, part2_flags)) =
-                self.words.get(&word[i..]).find(|(_stem, flags)| {
+            let direct_match = self
+                .words
+                .get(&word[i..])
+                .find(|(_stem, flags)| {
                     !has_flag!(flags, self.aff.options.need_affix_flag)
                         && self.aff.compound_rules.has_any_flags(flags)
-                }) {
-                words_data.push(part2_flags);
-                let ok = self.aff.compound_rules.any_rule_matches(words_data)
-                    && !(forceucase.forbid()
-                        && has_flag!(part2_flags, self.aff.options.compound_force_uppercase_flag));
-                words_data.pop();
-                ok
-            } else {
-                false
-            };
+                })
+                .is_some_and(|(_part2_stem, part2_flags)| {
+                    let part2_states = self.aff.compound_rules.advance(&part1_states, part2_flags);
+                    self.aff.compound_rules.any_complete(&part2_states)
+                        && !(forceucase.forbid()
+                            && has_flag!(
+                                part2_flags,
+                                self.aff.options.compound_force_uppercase_flag
+                            ))
+                });
 
             if direct_match {
-                words_data.pop();
                 return Some(CompoundingResult::new(part1_stem, part1_flags));
             }
 
-            // Recurse with part1 still in words_data, mirroring Nuspell's AT_SCOPE_EXIT
-            // which keeps part1 on the stack through the try_recursive label.
-            let result = self.check_compound_with_rules_impl(word, words_data, i, forceucase);
-            words_data.pop();
-            if let Some(r) = result {
-                return Some(r);
+            part1_states.retain(|state| !failed.contains(&(i, *state)));
+            if part1_states.is_empty() {
+                continue;
             }
+            // Like Nuspell, this returns the result for the second to last part of the compound
+            // rather than for the first part.
+            let result =
+                self.check_compound_with_rules_impl(word, &part1_states, i, forceucase, failed);
+            if result.is_some() {
+                return result;
+            }
+            failed.extend(part1_states.into_iter().map(|state| (i, state)));
         }
 
         None
@@ -2597,7 +2723,7 @@ pub(crate) struct AffixForm<'aff> {
 }
 
 // TODO: docs.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompoundingResult<'aff> {
     stem: &'aff Stem,
     flags: &'aff FlagSet,
@@ -2616,6 +2742,68 @@ impl<'aff> CompoundingResult<'aff> {
             affixed_and_modified: Default::default(),
         }
     }
+}
+
+/// The longest that a compound may become by expanding `SIMPLIFIEDTRIPLE` and
+/// `CHECKCOMPOUNDPATTERN` replacements.
+///
+/// Each part of a compound is checked with a recursive call, so this limits the stack usage.
+const MAX_EXPANDED_COMPOUND_LEN: usize = 2 * MAX_WORD_LEN;
+
+/// The state shared by all of the recursive calls made to check one compound word.
+struct CompoundSearch<'aff> {
+    forceucase: Forceucase,
+    /// The rest of the compound which is currently being checked.
+    rest: CompoundRest,
+    /// The length of the longest word which was reached while checking the current rest.
+    longest: usize,
+    /// The results of checking each rest of the compound so far, with the length that the rest
+    /// was expanded to at most.
+    results: BTreeMap<CompoundRestKey, (Option<CompoundingResult<'aff>>, usize)>,
+    /// The results which were affected by `MAX_EXPANDED_COMPOUND_LEN`. These also depend on the
+    /// length of the text before the rest, which is the key of the outer map.
+    limited_results: BTreeMap<usize, BTreeMap<CompoundRestKey, Option<CompoundingResult<'aff>>>>,
+}
+
+impl CompoundSearch<'_> {
+    fn new(word: &str, forceucase: Forceucase) -> Self {
+        Self {
+            forceucase,
+            rest: CompoundRest {
+                original_len: word.len(),
+                len: word.len(),
+            },
+            longest: word.len(),
+            results: BTreeMap::new(),
+            limited_results: BTreeMap::new(),
+        }
+    }
+}
+
+/// The size of the part of a compound which is left to check.
+///
+/// Note that the order of the fields matters for comparing these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CompoundRest {
+    /// The number of bytes at the end of the rest which are the same as in the original word,
+    /// before any `SIMPLIFIEDTRIPLE` or `CHECKCOMPOUNDPATTERN` replacement was expanded.
+    original_len: usize,
+    len: usize,
+}
+
+/// Everything that determines whether the rest of a compound is valid, as long as expanding it
+/// doesn't exceed `MAX_EXPANDED_COMPOUND_LEN`.
+///
+/// The position of the rest within the word is not enough to identify it since
+/// `SIMPLIFIEDTRIPLE` and `CHECKCOMPOUNDPATTERN` replacements rewrite the word.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CompoundRestKey {
+    /// The rest and the text before it which matters. See `Checker::compound_context_len`.
+    text: Box<[u8]>,
+    rest: CompoundRest,
+    /// The number of parts before the rest, up to just over the limit, and the number of syllables
+    /// in the whole word.
+    limits: Option<(usize, usize)>,
 }
 
 #[cfg(test)]
@@ -3140,5 +3328,186 @@ ski/A
         "#;
         let dict = Dictionary::new(aff, dic).unwrap();
         assert!(dict.check("foobarbaz"));
+    }
+
+    #[test]
+    fn compound_simplified_triple_one_letter_part() {
+        // <https://github.com/helix-editor/spellbook/issues/22>
+        // Re-inserting the dropped letter after a one-letter part gives back the same rest, so
+        // this used to recurse until the stack overflowed.
+        let aff = r#"
+        COMPOUNDFLAG A
+        COMPOUNDMIN 1
+        SIMPLIFIEDTRIPLE
+        "#;
+        let dic = r#"3
+        a/A
+        press/A
+        ski/A
+        "#;
+        let dict = Dictionary::new(aff, dic).unwrap();
+        assert!(!dict.check("aab"));
+        assert!(dict.check("aaa"));
+        assert!(dict.check("presski"));
+        assert!(dict.check("apresskia"));
+        assert!(!dict.check("apresskib"));
+    }
+
+    #[test]
+    fn compound_pattern_replacement_growing_rest() {
+        // Expanding "b" to "a" + "ab" leaves "ab" to check again after splitting off "aa".
+        let aff = r#"
+        COMPOUNDFLAG A
+        COMPOUNDMIN 1
+        CHECKCOMPOUNDPATTERN 1
+        CHECKCOMPOUNDPATTERN a ab b
+        "#;
+        let dic = r#"1
+        aa/A
+        "#;
+        let dict = Dictionary::new(aff, dic).unwrap();
+        assert!(!dict.check("ab"));
+
+        // The rest may grow as long as that uses up some of the word. Here "xzq" is "xa" + "bcq",
+        // which is as long as the word itself, and "xyq" is "xa" + "bcbcq".
+        let aff = r#"
+        COMPOUNDFLAG A
+        COMPOUNDMIN 1
+        CHECKCOMPOUNDPATTERN 2
+        CHECKCOMPOUNDPATTERN a bc z
+        CHECKCOMPOUNDPATTERN a bcbc y
+        "#;
+        let dic = r#"3
+        xa/A
+        bc/A
+        q/A
+        "#;
+        let dict = Dictionary::new(aff, dic).unwrap();
+        assert!(dict.check("xzq"));
+        assert!(dict.check("xyq"));
+        assert!(dict.check("xzxyq"));
+        assert!(!dict.check("xzr"));
+    }
+
+    #[test]
+    fn compound_pattern_replacement_many_histories() {
+        // Each "b" can be expanded in two ways, which only differ in the text before the rest.
+        // The third pattern looks at more of that text but never matches any of it.
+        let aff = String::from(
+            "COMPOUNDMIN 1\nCOMPOUNDFLAG A\nCHECKCOMPOUNDPATTERN 3\n\
+             CHECKCOMPOUNDPATTERN a b b\nCHECKCOMPOUNDPATTERN c b b\nCHECKCOMPOUNDPATTERN ",
+        ) + &"x".repeat(48)
+            + " q\n";
+        let dict = Dictionary::new(&aff, "2\nba/A\nbc/A\n").unwrap();
+        assert!(!dict.check(&("b".repeat(100) + "q")));
+    }
+
+    #[test]
+    fn compound_pattern_replacement_exceeding_max_len() {
+        // "x" can be expanded in two ways which leave the same rest to check. The first is so long
+        // that "y" can't be expanded after it but that is still possible after the second.
+        let end1 = "m".repeat(358) + "k";
+        let end2 = "n".repeat(358);
+        let aff = alloc::format!(
+            "COMPOUNDMIN 1\nCOMPOUNDFLAG A\nCHECKCOMPOUNDPATTERN 3\n\
+             CHECKCOMPOUNDPATTERN {end1} b x\n\
+             CHECKCOMPOUNDPATTERN k b x\n\
+             CHECKCOMPOUNDPATTERN {end2} b y\n"
+        );
+        let dic = alloc::format!("4\na{end1}/A\nak/A\nba{end2}/A\nb/A\n");
+        let dict = Dictionary::new(&aff, &dic).unwrap();
+        assert!(dict.check("axay"));
+
+        // After the first way to expand "x", expanding "z" to `end2` is just short enough. That
+        // part has a flag which the third pattern forbids. After the second way it is too long as
+        // well, which leaves "bz" + "qr".
+        let end1 = "m".repeat(359);
+        let end2 = "n".repeat(356);
+        let begin = "c".repeat(357);
+        let aff = alloc::format!(
+            "COMPOUNDMIN 1\nCOMPOUNDFLAG A\nCHECKCOMPOUNDPATTERN 5\n\
+             CHECKCOMPOUNDPATTERN k p/X x\n\
+             CHECKCOMPOUNDPATTERN ttk p x\n\
+             CHECKCOMPOUNDPATTERN p b/F\n\
+             CHECKCOMPOUNDPATTERN {end1} {begin} z\n\
+             CHECKCOMPOUNDPATTERN {end2} {begin} z\n"
+        );
+        let dic =
+            alloc::format!("8\nak/A\nattk/A\np/A\nb{end1}/A\nb{end2}/AF\n{begin}/A\nqr/A\nbz/A\n");
+        let dict = Dictionary::new(&aff, &dic).unwrap();
+        assert!(dict.check("axbzqr"));
+    }
+
+    #[test]
+    fn compound_pattern_spanning_parts() {
+        // The pattern looks further back than the part before the split, so whether "b" + "c" is
+        // allowed depends on what was split off before it.
+        let aff = r#"
+        COMPOUNDFLAG A
+        COMPOUNDMIN 1
+        CHECKCOMPOUNDPATTERN 1
+        CHECKCOMPOUNDPATTERN xab c
+        "#;
+        let dic = r#"5
+        xa/A
+        ya/A
+        b/A
+        c/A
+        d/A
+        "#;
+        let dict = Dictionary::new(aff, dic).unwrap();
+        assert!(dict.check("yabcd"));
+        assert!(!dict.check("xabcd"));
+        assert!(dict.check("xabd"));
+    }
+
+    #[test]
+    fn compound_rule_result_flags() {
+        // The flags of the second to last part are the ones which count, like in Nuspell.
+        let aff = r#"
+        COMPOUNDMIN 1
+        FORBIDDENWORD F
+        COMPOUNDRULE 1
+        COMPOUNDRULE ABC
+        "#;
+        let dict = Dictionary::new(aff, "3\nx/A\ny/BF\nz/C\n").unwrap();
+        assert!(!dict.check("xyz"));
+        let dict = Dictionary::new(aff, "3\nx/AF\ny/B\nz/C\n").unwrap();
+        assert!(dict.check("xyz"));
+    }
+
+    #[test]
+    fn compound_with_many_splits() {
+        // <https://github.com/helix-editor/spellbook/issues/22>
+        // Each of these took time exponential in the length of the word.
+        let dic = r#"3
+        a/A
+        aa/A
+        aaa/A
+        "#;
+        let valid = "a".repeat(MAX_WORD_LEN);
+        let invalid = "a".repeat(MAX_WORD_LEN - 1) + "q";
+
+        for rules in [
+            "COMPOUNDFLAG A",
+            "COMPOUNDFLAG A\nSIMPLIFIEDTRIPLE",
+            "COMPOUNDFLAG A\nCHECKCOMPOUNDPATTERN 1\nCHECKCOMPOUNDPATTERN a a a",
+            "COMPOUNDRULE 1\nCOMPOUNDRULE A*",
+            "COMPOUNDRULE 1\nCOMPOUNDRULE A*A*A*A*",
+        ] {
+            let aff = String::from("COMPOUNDMIN 1\n") + rules;
+            let dict = Dictionary::new(&aff, dic).unwrap();
+            assert!(dict.check(&valid), "{rules}");
+            assert!(!dict.check(&invalid), "{rules}");
+        }
+    }
+
+    #[test]
+    fn input_conversion_exceeding_max_word_len() {
+        let aff = String::from("COMPOUNDMIN 1\nCOMPOUNDFLAG A\nICONV 1\nICONV b ")
+            + &"a".repeat(MAX_WORD_LEN);
+        let dict = Dictionary::new(&aff, "1\na/A\n").unwrap();
+        assert!(dict.check("b"));
+        assert!(!dict.check("ba"));
     }
 }

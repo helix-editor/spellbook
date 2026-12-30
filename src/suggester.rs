@@ -77,17 +77,26 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
             return;
         }
 
-        self.suggest_impl(word, out);
+        self.suggest_impl(word, true, out);
     }
 
-    fn suggest_impl(&self, word: &str, out: &mut Vec<String>) {
+    /// Finds suggestions for a word or, for words with dashes, for one of its parts.
+    ///
+    /// Like in Hunspell, `split_dashes` is `false` for the parts. `ICONV` is applied to each part
+    /// and may introduce more dashes, so splitting the parts again could go on forever.
+    fn suggest_impl(&self, word: &str, split_dashes: bool, out: &mut Vec<String>) {
         if word.is_empty() {
             return;
         }
 
         // ICONV
         let word = self.checker.aff.input_conversions.convert(word);
-        let casing = classify_casing(&word);
+        // The conversion may have made the word longer.
+        if word.len() > MAX_WORD_LEN {
+            return;
+        }
+        let word = word.as_ref();
+        let casing = classify_casing(word);
         let mut hq_suggestions = false;
 
         match casing {
@@ -101,27 +110,27 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
                     .is_some()
                     && self
                         .checker
-                        .check_compound::<AT_COMPOUND_BEGIN>(&word, Forceucase::AllowBadForceucase)
+                        .check_compound::<AT_COMPOUND_BEGIN>(word, Forceucase::AllowBadForceucase)
                         .is_some()
                 {
-                    out.push(self.checker.aff.options.case_handling.titlecase(&word));
+                    out.push(self.checker.aff.options.case_handling.titlecase(word));
                     return;
                 }
-                hq_suggestions |= self.suggest_low(&word, out);
+                hq_suggestions |= self.suggest_low(word, out);
             }
             Casing::Init => {
-                hq_suggestions |= self.suggest_low(&word, out);
-                let word = self.checker.aff.options.case_handling.lowercase(&word);
+                hq_suggestions |= self.suggest_low(word, out);
+                let word = self.checker.aff.options.case_handling.lowercase(word);
                 hq_suggestions |= self.suggest_low(&word, out);
             }
             Casing::Camel | Casing::Pascal => {
-                hq_suggestions |= self.suggest_low(&word, out);
+                hq_suggestions |= self.suggest_low(word, out);
 
                 if let Some(dot_idx) = word.find('.') {
                     let after_dot = &word[dot_idx + 1..];
                     let casing_after_dot = classify_casing(after_dot);
                     if matches!(casing_after_dot, Casing::Init) {
-                        let mut buffer = String::from(word.as_ref());
+                        let mut buffer = String::from(word);
                         buffer.insert(dot_idx + 1, ' ');
                         // Nuspell inserts suggestions at the beginning of the list in this block.
                         // `insert_sug_first(word, out)`
@@ -138,7 +147,7 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
                         .aff
                         .options
                         .case_handling
-                        .lower_first_char(&word);
+                        .lower_first_char(word);
 
                     hq_suggestions |= self.suggest_low(&lowered, out);
                     if self.checker.check(&lowered) {
@@ -146,14 +155,14 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
                     }
                 }
 
-                let lowercase = self.checker.aff.options.case_handling.lowercase(&word);
+                let lowercase = self.checker.aff.options.case_handling.lowercase(word);
                 hq_suggestions |= self.suggest_low(&lowercase, out);
                 if self.checker.check(&lowercase) {
                     out.insert(0, lowercase);
                 }
 
                 if matches!(casing, Casing::Pascal) {
-                    let titlecase = self.checker.aff.options.case_handling.titlecase(&word);
+                    let titlecase = self.checker.aff.options.case_handling.titlecase(word);
                     hq_suggestions |= self.suggest_low(&titlecase, out);
                     if self.checker.check(&titlecase) {
                         out.insert(0, titlecase);
@@ -188,7 +197,7 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
                 }
             }
             Casing::All => {
-                let lower = self.checker.aff.options.case_handling.lowercase(&word);
+                let lower = self.checker.aff.options.case_handling.lowercase(word);
                 if self.checker.aff.options.keep_case_flag.is_some() && self.checker.check(&lower) {
                     out.insert(0, lower.clone());
                 }
@@ -207,9 +216,9 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
             && self.checker.aff.options.max_ngram_suggestions != 0
         {
             let buffer = if matches!(casing, Casing::None) {
-                Cow::Borrowed(word.as_ref())
+                Cow::Borrowed(word)
             } else {
-                Cow::Owned(self.checker.aff.options.case_handling.lowercase(&word))
+                Cow::Owned(self.checker.aff.options.case_handling.lowercase(word))
             };
             let old_len = out.len();
 
@@ -225,7 +234,7 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
 
         // For words with dashes, if there isn't already a suggestion with dashes, try replacing
         // each of the subwords by running the subword through the suggester.
-        let has_dash = word.contains('-');
+        let has_dash = split_dashes && word.contains('-');
         let has_dash_sug = has_dash && out.iter().any(|s| s.contains('-'));
         if has_dash && !has_dash_sug {
             // TODO: move this out into its own function?
@@ -238,7 +247,7 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
                     None => &word[i..],
                 };
                 if !self.checker.check(part) {
-                    self.suggest_impl(part, &mut suggestions_tmp);
+                    self.suggest_impl(part, false, &mut suggestions_tmp);
                     let mut buffer = String::with_capacity(word.len());
                     for s in suggestions_tmp.drain(..) {
                         buffer.clear();
@@ -265,6 +274,9 @@ impl<'a, S: BuildHasher> Suggester<'a, S> {
                 }
             }
         }
+
+        // A stem may be empty if all of its characters are ignored (`IGNORE`).
+        out.retain(|suggestion| !suggestion.is_empty());
 
         if matches!(casing, Casing::Init | Casing::Pascal) {
             for suggestion in out.iter_mut() {
@@ -1485,5 +1497,44 @@ mod test {
         let dict = Dictionary::new(aff, dic).unwrap();
         let mut out = Vec::new();
         dict.suggest("BäB", &mut out);
+    }
+
+    #[test]
+    fn input_conversion_introducing_dashes() {
+        // <https://github.com/helix-editor/spellbook/issues/22>
+        // ICONV is applied again to each part of a word with dashes. The parts were then split
+        // again too, introducing another dash each time until the stack overflowed.
+        let aff = r#"
+        ICONV 1
+        ICONV a -a
+        "#;
+        let dic = r#"1
+        hello
+        "#;
+        let dict = Dictionary::new(aff, dic).unwrap();
+        assert!(suggest(&dict, "xay").is_empty());
+        assert_eq!(suggest(&dict, "hellox-hello"), ["hello-hello"]);
+    }
+
+    #[test]
+    fn input_conversion_of_dash_parts() {
+        // The conversion only applies at the end of a word so it doesn't change the whole word.
+        let aff = r#"
+        ICONV 1
+        ICONV a_ b
+        TRY x
+        MAXNGRAMSUGS 0
+        "#;
+        let dict = Dictionary::new(aff, "2\nbx\nhello\n").unwrap();
+        assert_eq!(suggest(&dict, "a-hello"), ["bx-hello"]);
+    }
+
+    #[test]
+    fn empty_suggestion_panic() {
+        // <https://github.com/helix-editor/spellbook/issues/22>
+        // The only stem is empty once the ignored characters are erased.
+        let dict = Dictionary::new("IGNORE a", "1\na\n").unwrap();
+        assert!(suggest(&dict, "É").is_empty());
+        assert!(suggest(&dict, "é").is_empty());
     }
 }
